@@ -1,0 +1,2024 @@
+#!/usr/bin/env python3
+
+import sys
+import os
+import json
+import sqlite3
+import hashlib
+import secrets
+import shutil
+from datetime import datetime, timedelta
+from typing import Optional, Dict, List, Tuple, Any, Union
+from dataclasses import dataclass, field, asdict
+from enum import Enum
+from pathlib import Path
+import re
+import logging
+from functools import wraps
+
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
+    QComboBox, QTextEdit, QMessageBox, QStackedWidget, QHeaderView,
+    QDialog, QDialogButtonBox, QSpinBox, QDateEdit, QCheckBox,
+    QGroupBox, QTabWidget, QSplitter, QFrame, QFileDialog,
+    QProgressBar, QListWidget, QTreeWidget, QTreeWidgetItem,
+    QAbstractItemView, QMenu, QToolBar, QStatusBar
+)
+from PyQt6.QtCore import Qt, QTimer, QDateTime, pyqtSignal, QThread, QDate, QSize
+from PyQt6.QtGui import QFont, QPalette, QColor, QAction, QIcon, QPixmap
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('library_system.log'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class User:
+    user_id: Optional[int] = None
+    username: str = ""
+    password_hash: str = ""
+    salt: str = ""
+    email: str = ""
+    full_name: str = ""
+    role: str = "viewer"
+    created_at: str = ""
+    last_login: str = ""
+    is_active: bool = True
+    failed_attempts: int = 0
+    locked_until: Optional[str] = None
+
+
+@dataclass
+class Document:
+    doc_id: Optional[int] = None
+    title: str = ""
+    author: str = ""
+    isbn: str = ""
+    category: str = ""
+    subcategory: str = ""
+    publisher: str = ""
+    publication_date: str = ""
+    language: str = "English"
+    pages: int = 0
+    format: str = "PDF"
+    file_path: str = ""
+    file_size: int = 0
+    description: str = ""
+    tags: str = ""
+    added_by: str = ""
+    added_date: str = ""
+    last_modified: str = ""
+    access_level: str = "public"
+    downloads: int = 0
+    views: int = 0
+    rating: float = 0.0
+    is_available: bool = True
+
+
+@dataclass
+class AccessLog:
+    log_id: Optional[int] = None
+    user_id: int = 0
+    action: str = ""
+    resource: str = ""
+    timestamp: str = ""
+    ip_address: str = ""
+    status: str = ""
+    details: str = ""
+
+
+class SecurityManager:
+    MIN_PASSWORD_LENGTH = 8
+    MAX_LOGIN_ATTEMPTS = 5
+    LOCKOUT_DURATION = 300
+    SESSION_TIMEOUT = 1800
+    PASSWORD_PATTERN = re.compile(r'^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,}$')
+
+    @staticmethod
+    def hash_password(password: str, salt: Optional[bytes] = None) -> Tuple[str, str]:
+        if salt is None:
+            salt = secrets.token_bytes(32)
+        else:
+            salt = bytes.fromhex(salt) if isinstance(salt, str) else salt
+        pwd_hash = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 100000)
+        return pwd_hash.hex(), salt.hex()
+
+    @staticmethod
+    def verify_password(password: str, pwd_hash: str, salt: str) -> bool:
+        calculated_hash, _ = SecurityManager.hash_password(password, salt)
+        return secrets.compare_digest(calculated_hash, pwd_hash)
+
+    @staticmethod
+    def validate_password(password: str) -> Tuple[bool, str]:
+        if len(password) < SecurityManager.MIN_PASSWORD_LENGTH:
+            return False, f"Password must be at least {SecurityManager.MIN_PASSWORD_LENGTH} characters"
+        if not SecurityManager.PASSWORD_PATTERN.match(password):
+            return False, "Password must contain uppercase, lowercase, number, and special character"
+        return True, "Valid password"
+
+    @staticmethod
+    def sanitize_input(text: str) -> str:
+        if not text:
+            return ""
+        sanitized = re.sub(r'[<>\"\'%;()&+\-]', '', text)
+        return sanitized.strip()[:500]
+
+
+class DatabaseManager:
+    def __init__(self, db_path: str = "library_system.db"):
+        self.db_path = db_path
+        self.init_database()
+
+    def get_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+
+    def init_database(self):
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+
+            cursor.execute('''
+                           CREATE TABLE IF NOT EXISTS users
+                           (
+                               user_id
+                               INTEGER
+                               PRIMARY
+                               KEY
+                               AUTOINCREMENT,
+                               username
+                               TEXT
+                               UNIQUE
+                               NOT
+                               NULL,
+                               password_hash
+                               TEXT
+                               NOT
+                               NULL,
+                               salt
+                               TEXT
+                               NOT
+                               NULL,
+                               email
+                               TEXT
+                               UNIQUE
+                               NOT
+                               NULL,
+                               full_name
+                               TEXT
+                               NOT
+                               NULL,
+                               role
+                               TEXT
+                               DEFAULT
+                               'viewer',
+                               created_at
+                               TIMESTAMP
+                               DEFAULT
+                               CURRENT_TIMESTAMP,
+                               last_login
+                               TIMESTAMP,
+                               is_active
+                               BOOLEAN
+                               DEFAULT
+                               1,
+                               failed_attempts
+                               INTEGER
+                               DEFAULT
+                               0,
+                               locked_until
+                               TIMESTAMP,
+                               CHECK (
+                               role
+                               IN
+                           (
+                               'admin',
+                               'librarian',
+                               'viewer'
+                           ))
+                               )
+                           ''')
+
+            cursor.execute('''
+                           CREATE TABLE IF NOT EXISTS documents
+                           (
+                               doc_id
+                               INTEGER
+                               PRIMARY
+                               KEY
+                               AUTOINCREMENT,
+                               title
+                               TEXT
+                               NOT
+                               NULL,
+                               author
+                               TEXT
+                               NOT
+                               NULL,
+                               isbn
+                               TEXT,
+                               category
+                               TEXT
+                               NOT
+                               NULL,
+                               subcategory
+                               TEXT,
+                               publisher
+                               TEXT,
+                               publication_date
+                               DATE,
+                               language
+                               TEXT
+                               DEFAULT
+                               'English',
+                               pages
+                               INTEGER
+                               DEFAULT
+                               0,
+                               format
+                               TEXT
+                               DEFAULT
+                               'PDF',
+                               file_path
+                               TEXT,
+                               file_size
+                               INTEGER
+                               DEFAULT
+                               0,
+                               description
+                               TEXT,
+                               tags
+                               TEXT,
+                               added_by
+                               TEXT,
+                               added_date
+                               TIMESTAMP
+                               DEFAULT
+                               CURRENT_TIMESTAMP,
+                               last_modified
+                               TIMESTAMP
+                               DEFAULT
+                               CURRENT_TIMESTAMP,
+                               access_level
+                               TEXT
+                               DEFAULT
+                               'public',
+                               downloads
+                               INTEGER
+                               DEFAULT
+                               0,
+                               views
+                               INTEGER
+                               DEFAULT
+                               0,
+                               rating
+                               REAL
+                               DEFAULT
+                               0.0,
+                               is_available
+                               BOOLEAN
+                               DEFAULT
+                               1,
+                               CHECK (
+                               access_level
+                               IN
+                           (
+                               'public',
+                               'restricted',
+                               'private'
+                           ))
+                               )
+                           ''')
+
+            cursor.execute('''
+                           CREATE TABLE IF NOT EXISTS access_logs
+                           (
+                               log_id
+                               INTEGER
+                               PRIMARY
+                               KEY
+                               AUTOINCREMENT,
+                               user_id
+                               INTEGER,
+                               action
+                               TEXT
+                               NOT
+                               NULL,
+                               resource
+                               TEXT,
+                               timestamp
+                               TIMESTAMP
+                               DEFAULT
+                               CURRENT_TIMESTAMP,
+                               ip_address
+                               TEXT,
+                               status
+                               TEXT,
+                               details
+                               TEXT,
+                               FOREIGN
+                               KEY
+                           (
+                               user_id
+                           ) REFERENCES users
+                           (
+                               user_id
+                           )
+                               )
+                           ''')
+
+            cursor.execute('''
+                           CREATE TABLE IF NOT EXISTS checkouts
+                           (
+                               checkout_id
+                               INTEGER
+                               PRIMARY
+                               KEY
+                               AUTOINCREMENT,
+                               user_id
+                               INTEGER
+                               NOT
+                               NULL,
+                               doc_id
+                               INTEGER
+                               NOT
+                               NULL,
+                               checkout_date
+                               TIMESTAMP
+                               DEFAULT
+                               CURRENT_TIMESTAMP,
+                               due_date
+                               TIMESTAMP,
+                               return_date
+                               TIMESTAMP,
+                               status
+                               TEXT
+                               DEFAULT
+                               'active',
+                               FOREIGN
+                               KEY
+                           (
+                               user_id
+                           ) REFERENCES users
+                           (
+                               user_id
+                           ),
+                               FOREIGN KEY
+                           (
+                               doc_id
+                           ) REFERENCES documents
+                           (
+                               doc_id
+                           ),
+                               CHECK
+                           (
+                               status
+                               IN
+                           (
+                               'active',
+                               'returned',
+                               'overdue'
+                           ))
+                               )
+                           ''')
+
+            cursor.execute('''
+                           CREATE TABLE IF NOT EXISTS categories
+                           (
+                               category_id
+                               INTEGER
+                               PRIMARY
+                               KEY
+                               AUTOINCREMENT,
+                               name
+                               TEXT
+                               UNIQUE
+                               NOT
+                               NULL,
+                               description
+                               TEXT,
+                               parent_id
+                               INTEGER,
+                               created_at
+                               TIMESTAMP
+                               DEFAULT
+                               CURRENT_TIMESTAMP,
+                               FOREIGN
+                               KEY
+                           (
+                               parent_id
+                           ) REFERENCES categories
+                           (
+                               category_id
+                           )
+                               )
+                           ''')
+
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_username ON users(username)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_email ON users(email)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_doc_title ON documents(title)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_doc_author ON documents(author)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_doc_category ON documents(category)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_doc_isbn ON documents(isbn)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_access_logs_user ON access_logs(user_id)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_checkouts_user ON checkouts(user_id)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_checkouts_doc ON checkouts(doc_id)')
+
+            cursor.execute('SELECT COUNT(*) FROM users WHERE role = "admin"')
+            if cursor.fetchone()[0] == 0:
+                pwd_hash, salt = SecurityManager.hash_password('Admin@123')
+                cursor.execute('''
+                               INSERT INTO users (username, password_hash, salt, email, full_name, role)
+                               VALUES (?, ?, ?, ?, ?, ?)
+                               ''', ('admin', pwd_hash, salt, 'admin@library.local', 'System Administrator', 'admin'))
+
+            default_categories = [
+                ('Technology', 'Computer Science, IT, Engineering'),
+                ('Science', 'Physics, Chemistry, Biology'),
+                ('Mathematics', 'Pure and Applied Mathematics'),
+                ('Literature', 'Fiction and Non-fiction'),
+                ('History', 'World History and Culture'),
+                ('Business', 'Management, Economics, Finance'),
+                ('Arts', 'Music, Visual Arts, Performing Arts'),
+                ('Medicine', 'Medical and Health Sciences'),
+                ('Law', 'Legal Studies and References'),
+                ('Education', 'Teaching and Learning Resources')
+            ]
+
+            for cat_name, cat_desc in default_categories:
+                cursor.execute('''
+                               INSERT
+                               OR IGNORE INTO categories (name, description) VALUES (?, ?)
+                               ''', (cat_name, cat_desc))
+
+            conn.commit()
+            logger.info("Database initialized successfully")
+
+
+class ModernStyle:
+    COLORS = {
+        'primary': '#1e3a8a',
+        'primary_dark': '#1e40af',
+        'primary_light': '#3b82f6',
+        'secondary': '#0ea5e9',
+        'success': '#10b981',
+        'warning': '#f59e0b',
+        'danger': '#ef4444',
+        'light': '#f3f4f6',
+        'dark': '#1f2937',
+        'white': '#ffffff',
+        'gray': '#6b7280',
+        'gray_light': '#9ca3af',
+        'background': '#f9fafb',
+        'border': '#e5e7eb',
+        'text': '#111827'
+    }
+
+    @staticmethod
+    def get_stylesheet():
+        return f"""
+        QWidget {{
+            font-family: 'Segoe UI', Arial, sans-serif;
+            font-size: 14px;
+            background-color: {ModernStyle.COLORS['background']};
+            color: {ModernStyle.COLORS['text']};
+        }}
+        QMainWindow {{
+            background-color: {ModernStyle.COLORS['white']};
+        }}
+        QLabel {{
+            color: {ModernStyle.COLORS['text']};
+            padding: 2px;
+        }}
+        QLabel#heading {{
+            font-size: 24px;
+            font-weight: bold;
+            color: {ModernStyle.COLORS['primary']};
+            padding: 10px;
+        }}
+        QLabel#subheading {{
+            font-size: 16px;
+            color: {ModernStyle.COLORS['gray']};
+            padding: 5px;
+        }}
+        QLineEdit, QTextEdit, QSpinBox, QDateEdit {{
+            background-color: {ModernStyle.COLORS['white']};
+            border: 2px solid {ModernStyle.COLORS['border']};
+            border-radius: 6px;
+            padding: 10px;
+            color: {ModernStyle.COLORS['text']};
+            selection-background-color: {ModernStyle.COLORS['primary_light']};
+        }}
+        QComboBox {{
+            background-color: {ModernStyle.COLORS['white']};
+            border: 2px solid {ModernStyle.COLORS['border']};
+            border-radius: 6px;
+            padding: 8px;
+            color: {ModernStyle.COLORS['text']};
+            min-width: 150px;
+        }}
+        QComboBox::drop-down {{
+            border: none;
+            width: 30px;
+        }}
+        QComboBox::down-arrow {{
+            image: none;
+            border: 2px solid {ModernStyle.COLORS['primary']};
+            width: 8px;
+            height: 8px;
+            border-width: 0 2px 2px 0;
+            transform: rotate(45deg);
+            margin-right: 10px;
+        }}
+        QComboBox QAbstractItemView {{
+            background-color: {ModernStyle.COLORS['white']};
+            border: 2px solid {ModernStyle.COLORS['border']};
+            selection-background-color: {ModernStyle.COLORS['primary_light']};
+            selection-color: {ModernStyle.COLORS['white']};
+            color: {ModernStyle.COLORS['text']};
+            padding: 5px;
+        }}
+        QLineEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDateEdit:focus {{
+            border: 2px solid {ModernStyle.COLORS['primary_light']};
+            outline: none;
+        }}
+        QLineEdit:disabled, QTextEdit:disabled {{
+            background-color: {ModernStyle.COLORS['light']};
+            color: {ModernStyle.COLORS['gray']};
+        }}
+        QPushButton {{
+            background-color: {ModernStyle.COLORS['primary']};
+            color: {ModernStyle.COLORS['white']};
+            border: none;
+            border-radius: 6px;
+            padding: 12px 24px;
+            font-weight: 600;
+            min-width: 100px;
+        }}
+        QPushButton:hover {{
+            background-color: {ModernStyle.COLORS['primary_dark']};
+        }}
+        QPushButton:pressed {{
+            background-color: {ModernStyle.COLORS['dark']};
+        }}
+        QPushButton:disabled {{
+            background-color: {ModernStyle.COLORS['gray_light']};
+            color: {ModernStyle.COLORS['light']};
+        }}
+        QPushButton#primary {{
+            background-color: {ModernStyle.COLORS['primary_light']};
+        }}
+        QPushButton#primary:hover {{
+            background-color: {ModernStyle.COLORS['primary_dark']};
+        }}
+        QPushButton#success {{
+            background-color: {ModernStyle.COLORS['success']};
+        }}
+        QPushButton#success:hover {{
+            background-color: #059669;
+        }}
+        QPushButton#danger {{
+            background-color: {ModernStyle.COLORS['danger']};
+        }}
+        QPushButton#danger:hover {{
+            background-color: #dc2626;
+        }}
+        QTableWidget {{
+            background-color: {ModernStyle.COLORS['white']};
+            alternate-background-color: {ModernStyle.COLORS['background']};
+            border: 1px solid {ModernStyle.COLORS['border']};
+            border-radius: 8px;
+            gridline-color: {ModernStyle.COLORS['border']};
+        }}
+        QTableWidget::item {{
+            padding: 10px;
+            color: {ModernStyle.COLORS['text']};
+        }}
+        QTableWidget::item:selected {{
+            background-color: {ModernStyle.COLORS['primary_light']};
+            color: {ModernStyle.COLORS['white']};
+        }}
+        QHeaderView::section {{
+            background-color: {ModernStyle.COLORS['primary']};
+            color: {ModernStyle.COLORS['white']};
+            padding: 12px;
+            border: none;
+            font-weight: bold;
+            font-size: 13px;
+        }}
+        QTabWidget::pane {{
+            border: 1px solid {ModernStyle.COLORS['border']};
+            background-color: {ModernStyle.COLORS['white']};
+            border-radius: 8px;
+            top: -1px;
+        }}
+        QTabBar::tab {{
+            background-color: {ModernStyle.COLORS['light']};
+            color: {ModernStyle.COLORS['text']};
+            padding: 12px 24px;
+            margin-right: 4px;
+            border-top-left-radius: 8px;
+            border-top-right-radius: 8px;
+            font-weight: 500;
+        }}
+        QTabBar::tab:selected {{
+            background-color: {ModernStyle.COLORS['white']};
+            border-bottom: 3px solid {ModernStyle.COLORS['primary_light']};
+        }}
+        QTabBar::tab:hover {{
+            background-color: {ModernStyle.COLORS['background']};
+        }}
+        QScrollBar:vertical {{
+            background-color: {ModernStyle.COLORS['background']};
+            width: 14px;
+            border-radius: 7px;
+        }}
+        QScrollBar::handle:vertical {{
+            background-color: {ModernStyle.COLORS['gray_light']};
+            border-radius: 7px;
+            min-height: 30px;
+        }}
+        QScrollBar::handle:vertical:hover {{
+            background-color: {ModernStyle.COLORS['gray']};
+        }}
+        QStatusBar {{
+            background-color: {ModernStyle.COLORS['primary']};
+            color: {ModernStyle.COLORS['white']};
+            padding: 8px;
+            font-weight: 500;
+        }}
+        QGroupBox {{
+            border: 2px solid {ModernStyle.COLORS['border']};
+            border-radius: 8px;
+            margin-top: 16px;
+            padding-top: 16px;
+            background-color: {ModernStyle.COLORS['white']};
+            font-weight: 600;
+        }}
+        QGroupBox::title {{
+            color: {ModernStyle.COLORS['primary']};
+            font-weight: bold;
+            font-size: 15px;
+            padding: 0 10px;
+        }}
+        QTreeWidget {{
+            background-color: {ModernStyle.COLORS['white']};
+            border: 1px solid {ModernStyle.COLORS['border']};
+            border-radius: 8px;
+        }}
+        QTreeWidget::item {{
+            padding: 8px;
+        }}
+        QTreeWidget::item:selected {{
+            background-color: {ModernStyle.COLORS['primary_light']};
+            color: {ModernStyle.COLORS['white']};
+        }}
+        QListWidget {{
+            background-color: {ModernStyle.COLORS['white']};
+            border: 2px solid {ModernStyle.COLORS['border']};
+            border-radius: 6px;
+            padding: 5px;
+        }}
+        QListWidget::item {{
+            padding: 8px;
+            color: {ModernStyle.COLORS['text']};
+        }}
+        QListWidget::item:selected {{
+            background-color: {ModernStyle.COLORS['primary_light']};
+            color: {ModernStyle.COLORS['white']};
+        }}
+        QProgressBar {{
+            border: 1px solid {ModernStyle.COLORS['border']};
+            border-radius: 6px;
+            text-align: center;
+            background-color: {ModernStyle.COLORS['light']};
+        }}
+        QProgressBar::chunk {{
+            background-color: {ModernStyle.COLORS['success']};
+            border-radius: 5px;
+        }}
+        QMessageBox {{
+            background-color: {ModernStyle.COLORS['white']};
+        }}
+        QMessageBox QPushButton {{
+            min-width: 100px;
+        }}
+        QCheckBox {{
+            color: {ModernStyle.COLORS['text']};
+            spacing: 8px;
+        }}
+        QCheckBox::indicator {{
+            width: 20px;
+            height: 20px;
+            border: 2px solid {ModernStyle.COLORS['border']};
+            border-radius: 4px;
+            background-color: {ModernStyle.COLORS['white']};
+        }}
+        QCheckBox::indicator:checked {{
+            background-color: {ModernStyle.COLORS['primary_light']};
+            border-color: {ModernStyle.COLORS['primary_light']};
+        }}
+        """
+
+
+class CheckoutDialog(QDialog):
+    def __init__(self, parent=None, db_manager=None, current_user=None):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.current_user = current_user
+        self.selected_doc = None
+        self.setup_ui()
+
+    def setup_ui(self):
+        self.setWindowTitle("Checkout Document")
+        self.setModal(True)
+        self.resize(550, 450)
+        layout = QVBoxLayout(self)
+
+        search_group = QGroupBox("Search Document")
+        search_layout = QVBoxLayout()
+        search_layout.addWidget(QLabel("Search by Title:"))
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Type to search documents...")
+        self.search_input.textChanged.connect(self.search_documents)
+        search_layout.addWidget(self.search_input)
+        self.search_results = QListWidget()
+        self.search_results.itemClicked.connect(self.select_document)
+        search_layout.addWidget(self.search_results)
+        search_group.setLayout(search_layout)
+        layout.addWidget(search_group)
+
+        info_group = QGroupBox("Document Information")
+        info_layout = QVBoxLayout()
+        self.doc_info = QLabel("No document selected")
+        self.doc_info.setWordWrap(True)
+        info_layout.addWidget(self.doc_info)
+        info_layout.addWidget(QLabel("Due Date:"))
+        self.due_date = QDateEdit()
+        self.due_date.setDate(QDate.currentDate().addDays(14))
+        self.due_date.setMinimumDate(QDate.currentDate().addDays(1))
+        self.due_date.setCalendarPopup(True)
+        info_layout.addWidget(self.due_date)
+        info_group.setLayout(info_layout)
+        layout.addWidget(info_group)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        button_box.accepted.connect(self.process_checkout)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def search_documents(self):
+        search_text = self.search_input.text().strip()
+        self.search_results.clear()
+        if not search_text or len(search_text) < 2:
+            return
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT doc_id, title, author, is_available FROM documents WHERE title LIKE ? AND is_available = 1",
+                    (f"%{search_text}%",)
+                )
+                documents = cursor.fetchall()
+                for doc in documents:
+                    item_text = f"{doc['title']} by {doc['author']}"
+                    item = QListWidget.QListWidgetItem(item_text)
+                    item.setData(Qt.ItemDataRole.UserRole, doc['doc_id'])
+                    self.search_results.addItem(item)
+
+                if not documents:
+                    no_result = QListWidget.QListWidgetItem("No documents found")
+                    no_result.setFlags(Qt.ItemFlag.NoItemFlags)
+                    self.search_results.addItem(no_result)
+        except Exception as e:
+            logger.error(f"Error searching documents: {e}")
+            QMessageBox.warning(self, "Error", f"Search failed: {str(e)}")
+
+    def select_document(self, item):
+        doc_id = item.data(Qt.ItemDataRole.UserRole)
+        if not doc_id:
+            return
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT doc_id, title, author, publisher, publication_date, pages, category FROM documents WHERE doc_id = ?",
+                    (doc_id,)
+                )
+                doc = cursor.fetchone()
+                if doc:
+                    self.selected_doc = dict(doc)
+                    info_text = f"""
+<b>Title:</b> {doc['title']}<br>
+<b>Author:</b> {doc['author']}<br>
+<b>Category:</b> {doc['category']}<br>
+<b>Publisher:</b> {doc['publisher'] or 'N/A'}<br>
+<b>Publication Date:</b> {doc['publication_date'] or 'N/A'}<br>
+<b>Pages:</b> {doc['pages'] or 'N/A'}
+                    """
+                    self.doc_info.setText(info_text)
+        except Exception as e:
+            logger.error(f"Error selecting document: {e}")
+            QMessageBox.warning(self, "Error", f"Failed to load document: {str(e)}")
+
+    def process_checkout(self):
+        if not self.selected_doc:
+            QMessageBox.warning(self, "Error", "Please select a document first.")
+            return
+        if not self.current_user:
+            QMessageBox.warning(self, "Error", "User not logged in.")
+            return
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                due_date_str = self.due_date.date().toString("yyyy-MM-dd")
+
+                cursor.execute(
+                    "INSERT INTO checkouts (user_id, doc_id, due_date, status) VALUES (?, ?, ?, ?)",
+                    (self.current_user['user_id'], self.selected_doc['doc_id'], due_date_str, 'active')
+                )
+                cursor.execute(
+                    "UPDATE documents SET is_available = 0 WHERE doc_id = ?",
+                    (self.selected_doc['doc_id'],)
+                )
+                checkout_id = cursor.lastrowid
+                conn.commit()
+
+                cursor.execute('''
+                               SELECT c.*, u.username, u.full_name, d.title
+                               FROM checkouts c
+                                        JOIN users u ON c.user_id = u.user_id
+                                        JOIN documents d ON c.doc_id = d.doc_id
+                               WHERE c.checkout_id = ?
+                               ''', (checkout_id,))
+                checkout_data = cursor.fetchone()
+
+                if checkout_data:
+                    receipt = CheckoutReceiptDialog(self, dict(checkout_data))
+                    receipt.exec()
+
+                QMessageBox.information(self, "Success", "Document checked out successfully!")
+                self.accept()
+        except Exception as e:
+            logger.error(f"Checkout error: {e}")
+            QMessageBox.warning(self, "Error", f"Checkout failed: {str(e)}")
+
+
+class CheckoutReceiptDialog(QDialog):
+    def __init__(self, parent=None, checkout_data=None):
+        super().__init__(parent)
+        self.checkout_data = checkout_data
+        self.setup_ui()
+
+    def setup_ui(self):
+        self.setWindowTitle("Checkout Receipt")
+        self.setModal(True)
+        self.resize(450, 350)
+        layout = QVBoxLayout(self)
+
+        receipt_group = QGroupBox("Library Checkout Receipt")
+        receipt_layout = QVBoxLayout()
+        receipt_text = f"""
+LIBRARY CHECKOUT RECEIPT
+{'=' * 40}
+Receipt #: {self.checkout_data['checkout_id']}
+Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+{'-' * 40}
+User: {self.checkout_data['full_name']}
+Username: {self.checkout_data['username']}
+{'-' * 40}
+Document: {self.checkout_data['title']}
+Checkout Date: {self.checkout_data['checkout_date']}
+Due Date: {self.checkout_data['due_date']}
+{'-' * 40}
+Status: CHECKED OUT
+Please return by due date to avoid late fees.
+{'=' * 40}
+Thank you for using our library!
+        """
+        self.receipt_display = QTextEdit()
+        self.receipt_display.setPlainText(receipt_text)
+        self.receipt_display.setReadOnly(True)
+        receipt_layout.addWidget(self.receipt_display)
+        receipt_group.setLayout(receipt_layout)
+        layout.addWidget(receipt_group)
+
+        button_layout = QHBoxLayout()
+        print_btn = QPushButton("Print Receipt")
+        print_btn.setObjectName("primary")
+        print_btn.clicked.connect(self.print_receipt)
+        button_layout.addWidget(print_btn)
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        button_layout.addWidget(close_btn)
+        layout.addLayout(button_layout)
+
+    def print_receipt(self):
+        receipt_text = self.receipt_display.toPlainText()
+        logger.info(f"Printing receipt:\n{receipt_text}")
+        QMessageBox.information(self, "Print", "Receipt sent to printer!")
+
+
+class ReturnDialog(QDialog):
+    def __init__(self, parent=None, db_manager=None, current_user=None):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.current_user = current_user
+        self.selected_checkout_id = None
+        self.setup_ui()
+
+    def setup_ui(self):
+        self.setWindowTitle("Return Document")
+        self.setModal(True)
+        self.resize(550, 450)
+        layout = QVBoxLayout(self)
+
+        active_group = QGroupBox("Active Checkouts")
+        active_layout = QVBoxLayout()
+        self.checkouts_list = QListWidget()
+        self.checkouts_list.itemClicked.connect(self.select_checkout)
+        active_layout.addWidget(self.checkouts_list)
+        active_group.setLayout(active_layout)
+        layout.addWidget(active_group)
+
+        info_group = QGroupBox("Checkout Information")
+        info_layout = QVBoxLayout()
+        self.checkout_info = QLabel("No checkout selected")
+        self.checkout_info.setWordWrap(True)
+        info_layout.addWidget(self.checkout_info)
+        info_group.setLayout(info_layout)
+        layout.addWidget(info_group)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        button_box.accepted.connect(self.process_return)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+        self.load_active_checkouts()
+
+    def load_active_checkouts(self):
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                               SELECT c.checkout_id, c.checkout_date, c.due_date, d.title, d.author
+                               FROM checkouts c
+                                        JOIN documents d ON c.doc_id = d.doc_id
+                               WHERE c.user_id = ?
+                                 AND c.status = 'active'
+                               ''', (self.current_user['user_id'],))
+                checkouts = cursor.fetchall()
+                self.checkouts_list.clear()
+
+                if not checkouts:
+                    no_checkout = QListWidget.QListWidgetItem("No active checkouts")
+                    no_checkout.setFlags(Qt.ItemFlag.NoItemFlags)
+                    self.checkouts_list.addItem(no_checkout)
+                    return
+
+                for checkout in checkouts:
+                    due_date = datetime.strptime(checkout['due_date'], '%Y-%m-%d').date()
+                    today = datetime.now().date()
+                    status = "OVERDUE" if due_date < today else "Active"
+                    item_text = f"{checkout['title']} (Due: {checkout['due_date']}) - {status}"
+                    item = QListWidget.QListWidgetItem(item_text)
+                    item.setData(Qt.ItemDataRole.UserRole, checkout['checkout_id'])
+                    self.checkouts_list.addItem(item)
+        except Exception as e:
+            logger.error(f"Error loading checkouts: {e}")
+
+    def select_checkout(self, item):
+        checkout_id = item.data(Qt.ItemDataRole.UserRole)
+        if not checkout_id:
+            return
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                               SELECT c.*, d.title, d.author, u.full_name
+                               FROM checkouts c
+                                        JOIN documents d ON c.doc_id = d.doc_id
+                                        JOIN users u ON c.user_id = u.user_id
+                               WHERE c.checkout_id = ?
+                               ''', (checkout_id,))
+                checkout = cursor.fetchone()
+                if checkout:
+                    due_date = datetime.strptime(checkout['due_date'], '%Y-%m-%d').date()
+                    today = datetime.now().date()
+                    days_overdue = (today - due_date).days if due_date < today else 0
+                    info_text = f"""
+<b>Title:</b> {checkout['title']}<br>
+<b>Author:</b> {checkout['author']}<br>
+<b>Checkout Date:</b> {checkout['checkout_date']}<br>
+<b>Due Date:</b> {checkout['due_date']}<br>
+<b>Borrower:</b> {checkout['full_name']}<br>
+<b>Days Overdue:</b> {days_overdue}
+                    """
+                    self.checkout_info.setText(info_text)
+                    self.selected_checkout_id = checkout_id
+        except Exception as e:
+            logger.error(f"Error selecting checkout: {e}")
+
+    def process_return(self):
+        if not self.selected_checkout_id:
+            QMessageBox.warning(self, "Error", "Please select a checkout to return.")
+            return
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "UPDATE checkouts SET status = 'returned', return_date = CURRENT_TIMESTAMP WHERE checkout_id = ?",
+                    (self.selected_checkout_id,)
+                )
+                cursor.execute(
+                    "UPDATE documents SET is_available = 1 WHERE doc_id = (SELECT doc_id FROM checkouts WHERE checkout_id = ?)",
+                    (self.selected_checkout_id,)
+                )
+                conn.commit()
+                QMessageBox.information(self, "Success", "Document returned successfully!")
+                self.accept()
+        except Exception as e:
+            logger.error(f"Return error: {e}")
+            QMessageBox.warning(self, "Error", f"Return failed: {str(e)}")
+
+
+class RegisterDialog(QDialog):
+    def __init__(self, parent=None, db_manager=None):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.setup_ui()
+
+    def setup_ui(self):
+        self.setWindowTitle("Register New User")
+        self.setModal(True)
+        self.resize(450, 450)
+        layout = QVBoxLayout(self)
+
+        form_group = QGroupBox("User Registration")
+        form_layout = QVBoxLayout()
+
+        form_layout.addWidget(QLabel("Username:"))
+        self.username_input = QLineEdit()
+        self.username_input.setPlaceholderText("Choose a username")
+        form_layout.addWidget(self.username_input)
+
+        form_layout.addWidget(QLabel("Password:"))
+        self.password_input = QLineEdit()
+        self.password_input.setPlaceholderText("Min 8 chars, uppercase, lowercase, number, special char")
+        self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        form_layout.addWidget(self.password_input)
+
+        form_layout.addWidget(QLabel("Confirm Password:"))
+        self.confirm_password_input = QLineEdit()
+        self.confirm_password_input.setPlaceholderText("Re-enter password")
+        self.confirm_password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        form_layout.addWidget(self.confirm_password_input)
+
+        form_layout.addWidget(QLabel("Email:"))
+        self.email_input = QLineEdit()
+        self.email_input.setPlaceholderText("your.email@example.com")
+        form_layout.addWidget(self.email_input)
+
+        form_layout.addWidget(QLabel("Full Name:"))
+        self.full_name_input = QLineEdit()
+        self.full_name_input.setPlaceholderText("Your full name")
+        form_layout.addWidget(self.full_name_input)
+
+        form_group.setLayout(form_layout)
+        layout.addWidget(form_group)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        button_box.accepted.connect(self.register_user)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def register_user(self):
+        username = self.username_input.text().strip()
+        password = self.password_input.text()
+        confirm_password = self.confirm_password_input.text()
+        email = self.email_input.text().strip()
+        full_name = self.full_name_input.text().strip()
+
+        if not all([username, password, email, full_name]):
+            QMessageBox.warning(self, "Error", "All fields are required.")
+            return
+
+        if password != confirm_password:
+            QMessageBox.warning(self, "Error", "Passwords do not match.")
+            return
+
+        is_valid, msg = SecurityManager.validate_password(password)
+        if not is_valid:
+            QMessageBox.warning(self, "Password Error", msg)
+            return
+
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                pwd_hash, salt = SecurityManager.hash_password(password)
+                cursor.execute(
+                    "INSERT INTO users (username, password_hash, salt, email, full_name, role) VALUES (?, ?, ?, ?, ?, ?)",
+                    (username, pwd_hash, salt, email, full_name, 'viewer')
+                )
+                conn.commit()
+                QMessageBox.information(self, "Success", "User registered successfully! You can now login.")
+                self.accept()
+        except sqlite3.IntegrityError:
+            QMessageBox.warning(self, "Error", "Username or email already exists.")
+        except Exception as e:
+            QMessageBox.warning(self, "Error", f"Registration failed: {str(e)}")
+
+
+class AddDocumentDialog(QDialog):
+    def __init__(self, parent=None, db_manager=None, current_user=None):
+        super().__init__(parent)
+        self.db_manager = db_manager
+        self.current_user = current_user
+        self.setup_ui()
+
+    def setup_ui(self):
+        self.setWindowTitle("Add New Document")
+        self.setModal(True)
+        self.resize(550, 650)
+        layout = QVBoxLayout(self)
+
+        form_group = QGroupBox("Document Information")
+        form_layout = QVBoxLayout()
+
+        form_layout.addWidget(QLabel("Title:"))
+        self.title_input = QLineEdit()
+        self.title_input.setPlaceholderText("Enter document title")
+        form_layout.addWidget(self.title_input)
+
+        form_layout.addWidget(QLabel("Author:"))
+        self.author_input = QLineEdit()
+        self.author_input.setPlaceholderText("Enter author name")
+        form_layout.addWidget(self.author_input)
+
+        form_layout.addWidget(QLabel("Category:"))
+        self.category_combo = QComboBox()
+        self.category_combo.addItems([
+            "Technology", "Science", "Mathematics", "Literature", "History",
+            "Business", "Arts", "Medicine", "Law", "Education"
+        ])
+        form_layout.addWidget(self.category_combo)
+
+        form_layout.addWidget(QLabel("Publisher:"))
+        self.publisher_input = QLineEdit()
+        self.publisher_input.setPlaceholderText("Enter publisher name")
+        form_layout.addWidget(self.publisher_input)
+
+        form_layout.addWidget(QLabel("Publication Date:"))
+        self.publication_date = QDateEdit()
+        self.publication_date.setDate(QDate.currentDate())
+        self.publication_date.setCalendarPopup(True)
+        form_layout.addWidget(self.publication_date)
+
+        form_layout.addWidget(QLabel("Description:"))
+        self.description_input = QTextEdit()
+        self.description_input.setPlaceholderText("Enter document description")
+        self.description_input.setMaximumHeight(100)
+        form_layout.addWidget(self.description_input)
+
+        form_group.setLayout(form_layout)
+        layout.addWidget(form_group)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        button_box.accepted.connect(self.add_document)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def add_document(self):
+        title = self.title_input.text().strip()
+        author = self.author_input.text().strip()
+        category = self.category_combo.currentText()
+        publisher = self.publisher_input.text().strip()
+        publication_date = self.publication_date.date().toString("yyyy-MM-dd")
+        description = self.description_input.toPlainText().strip()
+
+        if not title or not author:
+            QMessageBox.warning(self, "Error", "Title and Author are required.")
+            return
+
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """INSERT INTO documents
+                       (title, author, category, publisher, publication_date, description, added_by)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (title, author, category, publisher, publication_date, description, self.current_user['username'])
+                )
+                conn.commit()
+                QMessageBox.information(self, "Success", "Document added successfully!")
+                self.accept()
+        except Exception as e:
+            logger.error(f"Add document error: {e}")
+            QMessageBox.warning(self, "Error", f"Failed to add document: {str(e)}")
+
+
+class LibraryManagementSystem(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.db_manager = DatabaseManager()
+        self.current_user = None
+        self.session_timer = QTimer()
+        self.session_timer.timeout.connect(self.check_session_timeout)
+        self.session_timer.start(60000)
+        self.last_activity = datetime.now()
+
+        self.init_ui()
+        self.show_login_screen()
+
+    def show_login_screen(self):
+        self.current_user = None
+        self.stacked_widget.setCurrentIndex(0)
+        self.username_input.clear()
+        self.password_input.clear()
+        self.username_input.setFocus()
+
+    def init_ui(self):
+        self.setWindowTitle("Information Library Management System")
+        self.setGeometry(100, 100, 1400, 900)
+        self.setStyleSheet(ModernStyle.get_stylesheet())
+
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        self.main_layout = QVBoxLayout(central_widget)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.stacked_widget = QStackedWidget()
+        self.main_layout.addWidget(self.stacked_widget)
+
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+        self.status_bar.showMessage("System Ready")
+
+        self.setup_login_screen()
+        self.setup_main_screen()
+
+    def setup_login_screen(self):
+        login_widget = QWidget()
+        login_widget.setStyleSheet(
+            f"background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {ModernStyle.COLORS['primary']}, stop:1 {ModernStyle.COLORS['primary_light']});")
+        layout = QVBoxLayout(login_widget)
+
+        container = QWidget()
+        container.setMaximumWidth(450)
+        container.setStyleSheet(f"""
+            background-color: {ModernStyle.COLORS['white']};
+            border-radius: 16px;
+            padding: 20px;
+        """)
+        container_layout = QVBoxLayout(container)
+        container_layout.setSpacing(15)
+
+        title_label = QLabel("Library Management System")
+        title_label.setObjectName("heading")
+        title_label.setStyleSheet(f"color: {ModernStyle.COLORS['primary']}; font-size: 28px; font-weight: bold;")
+        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        container_layout.addWidget(title_label)
+
+        subtitle_label = QLabel("Secure Digital Library Platform")
+        subtitle_label.setObjectName("subheading")
+        subtitle_label.setStyleSheet(f"color: {ModernStyle.COLORS['gray']}; font-size: 14px;")
+        subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        container_layout.addWidget(subtitle_label)
+
+        container_layout.addSpacing(20)
+
+        form_group = QGroupBox("User Authentication")
+        form_layout = QVBoxLayout()
+
+        form_layout.addWidget(QLabel("Username:"))
+        self.username_input = QLineEdit()
+        self.username_input.setPlaceholderText("Enter your username")
+        form_layout.addWidget(self.username_input)
+
+        form_layout.addWidget(QLabel("Password:"))
+        self.password_input = QLineEdit()
+        self.password_input.setPlaceholderText("Enter your password")
+        self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        form_layout.addWidget(self.password_input)
+
+        self.remember_checkbox = QCheckBox("Remember me")
+        form_layout.addWidget(self.remember_checkbox)
+
+        form_group.setLayout(form_layout)
+        container_layout.addWidget(form_group)
+
+        login_btn = QPushButton("Login")
+        login_btn.setObjectName("primary")
+        login_btn.clicked.connect(self.handle_login)
+        container_layout.addWidget(login_btn)
+
+        register_btn = QPushButton("Register New User")
+        register_btn.clicked.connect(self.show_register_dialog)
+        container_layout.addWidget(register_btn)
+
+        hint_label = QLabel("Default admin credentials: admin / Admin@123")
+        hint_label.setStyleSheet(f"color: {ModernStyle.COLORS['gray']}; font-size: 11px;")
+        hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        container_layout.addWidget(hint_label)
+
+        layout.addStretch()
+        layout.addWidget(container, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addStretch()
+
+        self.stacked_widget.addWidget(login_widget)
+        self.password_input.returnPressed.connect(self.handle_login)
+
+    def setup_main_screen(self):
+        main_widget = QWidget()
+        layout = QVBoxLayout(main_widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        toolbar = QToolBar()
+        toolbar.setStyleSheet(f"""
+            QToolBar {{
+                background-color: {ModernStyle.COLORS['white']};
+                border-bottom: 2px solid {ModernStyle.COLORS['border']};
+                padding: 8px;
+                spacing: 10px;
+            }}
+            QToolBar QLabel {{
+                color: {ModernStyle.COLORS['text']};
+                font-weight: 600;
+                padding: 5px 15px;
+            }}
+        """)
+        self.addToolBar(toolbar)
+
+        logout_action = QAction("Logout", self)
+        logout_action.triggered.connect(self.handle_logout)
+        toolbar.addAction(logout_action)
+
+        profile_action = QAction("Profile", self)
+        profile_action.triggered.connect(self.show_profile)
+        toolbar.addAction(profile_action)
+
+        toolbar.addSeparator()
+
+        self.user_info_label = QLabel()
+        toolbar.addWidget(self.user_info_label)
+
+        self.tab_widget = QTabWidget()
+        layout.addWidget(self.tab_widget)
+
+        self.create_dashboard_tab()
+        self.create_documents_tab()
+        self.create_search_tab()
+        self.create_checkouts_tab()
+
+        self.stacked_widget.addWidget(main_widget)
+
+    def create_dashboard_tab(self):
+        dashboard_widget = QWidget()
+        layout = QVBoxLayout(dashboard_widget)
+        layout.setSpacing(20)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        self.welcome_label = QLabel()
+        self.welcome_label.setObjectName("heading")
+        layout.addWidget(self.welcome_label)
+
+        stats_layout = QHBoxLayout()
+
+        doc_stats = QGroupBox("Library Statistics")
+        doc_layout = QVBoxLayout()
+        self.total_docs_label = QLabel("Total Documents: 0")
+        self.total_docs_label.setStyleSheet("font-size: 16px; padding: 5px;")
+        self.total_users_label = QLabel("Total Users: 0")
+        self.total_users_label.setStyleSheet("font-size: 16px; padding: 5px;")
+        self.active_checkouts_label = QLabel("Active Checkouts: 0")
+        self.active_checkouts_label.setStyleSheet("font-size: 16px; padding: 5px;")
+        doc_layout.addWidget(self.total_docs_label)
+        doc_layout.addWidget(self.total_users_label)
+        doc_layout.addWidget(self.active_checkouts_label)
+        doc_stats.setLayout(doc_layout)
+        stats_layout.addWidget(doc_stats)
+
+        activity_group = QGroupBox("Recent Activity")
+        activity_layout = QVBoxLayout()
+        self.activity_list = QListWidget()
+        activity_layout.addWidget(self.activity_list)
+        activity_group.setLayout(activity_layout)
+        stats_layout.addWidget(activity_group)
+
+        layout.addLayout(stats_layout)
+
+        actions_group = QGroupBox("Quick Actions")
+        actions_layout = QHBoxLayout()
+
+        self.add_doc_btn = QPushButton("Add Document")
+        self.add_doc_btn.setObjectName("success")
+        self.add_doc_btn.clicked.connect(self.show_add_document_dialog)
+        actions_layout.addWidget(self.add_doc_btn)
+
+        search_btn = QPushButton("Search Library")
+        search_btn.setObjectName("primary")
+        search_btn.clicked.connect(lambda: self.tab_widget.setCurrentIndex(2))
+        actions_layout.addWidget(search_btn)
+
+        checkout_btn = QPushButton("Checkout Document")
+        checkout_btn.setObjectName("primary")
+        checkout_btn.clicked.connect(self.show_checkout_dialog)
+        actions_layout.addWidget(checkout_btn)
+
+        return_btn = QPushButton("Return Document")
+        return_btn.setObjectName("success")
+        return_btn.clicked.connect(self.show_return_dialog)
+        actions_layout.addWidget(return_btn)
+
+        actions_group.setLayout(actions_layout)
+        layout.addWidget(actions_group)
+
+        layout.addStretch()
+        self.tab_widget.addTab(dashboard_widget, "Dashboard")
+
+    def create_documents_tab(self):
+        documents_widget = QWidget()
+        layout = QVBoxLayout(documents_widget)
+        layout.setContentsMargins(15, 15, 15, 15)
+
+        toolbar_layout = QHBoxLayout()
+
+        self.add_doc_toolbar_btn = QPushButton("Add Document")
+        self.add_doc_toolbar_btn.setObjectName("success")
+        self.add_doc_toolbar_btn.clicked.connect(self.show_add_document_dialog)
+        toolbar_layout.addWidget(self.add_doc_toolbar_btn)
+
+        self.edit_doc_btn = QPushButton("Edit Selected")
+        self.edit_doc_btn.clicked.connect(self.edit_selected_document)
+        toolbar_layout.addWidget(self.edit_doc_btn)
+
+        self.delete_doc_btn = QPushButton("Delete Selected")
+        self.delete_doc_btn.setObjectName("danger")
+        self.delete_doc_btn.clicked.connect(self.delete_selected_document)
+        toolbar_layout.addWidget(self.delete_doc_btn)
+
+        toolbar_layout.addStretch()
+
+        self.category_filter_combo = QComboBox()
+        self.category_filter_combo.addItems(
+            ["All Categories", "Technology", "Science", "Mathematics", "Literature", "History", "Business", "Arts",
+             "Medicine", "Law", "Education"])
+        self.category_filter_combo.currentTextChanged.connect(self.filter_documents)
+        toolbar_layout.addWidget(QLabel("Category:"))
+        toolbar_layout.addWidget(self.category_filter_combo)
+
+        layout.addLayout(toolbar_layout)
+
+        self.documents_table = QTableWidget()
+        self.documents_table.setColumnCount(6)
+        self.documents_table.setHorizontalHeaderLabels([
+            "ID", "Title", "Author", "Category", "Publisher", "Available"
+        ])
+        self.documents_table.horizontalHeader().setStretchLastSection(True)
+        self.documents_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.documents_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.documents_table.setAlternatingRowColors(True)
+        self.documents_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.documents_table)
+
+        self.tab_widget.addTab(documents_widget, "Documents")
+
+    def create_search_tab(self):
+        search_widget = QWidget()
+        layout = QVBoxLayout(search_widget)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        search_group = QGroupBox("Search Criteria")
+        form_layout = QVBoxLayout()
+
+        title_layout = QHBoxLayout()
+        title_layout.addWidget(QLabel("Title:"))
+        self.search_title = QLineEdit()
+        self.search_title.setPlaceholderText("Enter document title")
+        title_layout.addWidget(self.search_title)
+        form_layout.addLayout(title_layout)
+
+        author_layout = QHBoxLayout()
+        author_layout.addWidget(QLabel("Author:"))
+        self.search_author = QLineEdit()
+        self.search_author.setPlaceholderText("Enter author name")
+        author_layout.addWidget(self.search_author)
+        form_layout.addLayout(author_layout)
+
+        category_layout = QHBoxLayout()
+        category_layout.addWidget(QLabel("Category:"))
+        self.search_category = QComboBox()
+        self.search_category.addItems([
+            "All", "Technology", "Science", "Mathematics", "Literature", "History",
+            "Business", "Arts", "Medicine", "Law", "Education"
+        ])
+        category_layout.addWidget(self.search_category)
+        form_layout.addLayout(category_layout)
+
+        search_btn = QPushButton("Search")
+        search_btn.setObjectName("primary")
+        search_btn.clicked.connect(self.perform_search)
+        form_layout.addWidget(search_btn)
+
+        search_group.setLayout(form_layout)
+        layout.addWidget(search_group)
+
+        self.search_results_table = QTableWidget()
+        self.search_results_table.setColumnCount(6)
+        self.search_results_table.setHorizontalHeaderLabels([
+            "ID", "Title", "Author", "Category", "Publisher", "Available"
+        ])
+        self.search_results_table.horizontalHeader().setStretchLastSection(True)
+        self.search_results_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.search_results_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.search_results_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.search_results_table)
+
+        self.tab_widget.addTab(search_widget, "Search Library")
+
+    def create_checkouts_tab(self):
+        checkouts_widget = QWidget()
+        layout = QVBoxLayout(checkouts_widget)
+        layout.setContentsMargins(15, 15, 15, 15)
+
+        toolbar_layout = QHBoxLayout()
+        refresh_btn = QPushButton("Refresh Checkouts")
+        refresh_btn.setObjectName("primary")
+        refresh_btn.clicked.connect(self.load_checkouts)
+        toolbar_layout.addWidget(refresh_btn)
+        toolbar_layout.addStretch()
+        layout.addLayout(toolbar_layout)
+
+        self.checkouts_table = QTableWidget()
+        self.checkouts_table.setColumnCount(6)
+        self.checkouts_table.setHorizontalHeaderLabels([
+            "ID", "User", "Document", "Checkout Date", "Due Date", "Status"
+        ])
+        self.checkouts_table.horizontalHeader().setStretchLastSection(True)
+        self.checkouts_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.checkouts_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.checkouts_table.setAlternatingRowColors(True)
+        self.checkouts_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.checkouts_table)
+
+        self.tab_widget.addTab(checkouts_widget, "Checkouts")
+
+    def create_admin_tab(self):
+        admin_widget = QWidget()
+        layout = QVBoxLayout(admin_widget)
+
+        admin_tabs = QTabWidget()
+        layout.addWidget(admin_tabs)
+
+        users_tab = QWidget()
+        users_layout = QVBoxLayout(users_tab)
+
+        refresh_btn = QPushButton("Refresh Users")
+        refresh_btn.setObjectName("primary")
+        refresh_btn.clicked.connect(self.load_users)
+        users_layout.addWidget(refresh_btn)
+
+        self.users_table = QTableWidget()
+        self.users_table.setColumnCount(6)
+        self.users_table.setHorizontalHeaderLabels([
+            "ID", "Username", "Full Name", "Email", "Role", "Status"
+        ])
+        self.users_table.horizontalHeader().setStretchLastSection(True)
+        self.users_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.users_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        users_layout.addWidget(self.users_table)
+
+        admin_tabs.addTab(users_tab, "Manage Users")
+
+        logs_tab = QWidget()
+        logs_layout = QVBoxLayout(logs_tab)
+
+        refresh_logs_btn = QPushButton("Refresh Logs")
+        refresh_logs_btn.clicked.connect(self.load_logs)
+        logs_layout.addWidget(refresh_logs_btn)
+
+        self.logs_table = QTableWidget()
+        self.logs_table.setColumnCount(5)
+        self.logs_table.setHorizontalHeaderLabels(["ID", "User", "Action", "Resource", "Timestamp"])
+        self.logs_table.horizontalHeader().setStretchLastSection(True)
+        self.logs_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        logs_layout.addWidget(self.logs_table)
+
+        admin_tabs.addTab(logs_tab, "Access Logs")
+
+        self.tab_widget.addTab(admin_widget, "Admin Panel")
+
+    def update_ui_permissions(self):
+        """Update UI based on user role"""
+        if not self.current_user:
+            return
+
+        is_admin = self.current_user['role'] == 'admin'
+        is_librarian = self.current_user['role'] == 'librarian'
+
+        # Hide/show admin tab
+        admin_tab_index = self.tab_widget.count() - 1
+        if not is_admin:
+            if self.tab_widget.count() > 4:
+                self.tab_widget.removeTab(admin_tab_index)
+        else:
+            if self.tab_widget.count() == 4:
+                self.create_admin_tab()
+
+        # Enable/disable document management buttons
+        can_manage = is_admin or is_librarian
+        self.add_doc_btn.setVisible(can_manage)
+        self.add_doc_toolbar_btn.setVisible(can_manage)
+        self.edit_doc_btn.setVisible(can_manage)
+        self.delete_doc_btn.setVisible(can_manage)
+
+    def show_checkout_dialog(self):
+        if not self.current_user:
+            QMessageBox.warning(self, "Error", "Please login first.")
+            return
+        dialog = CheckoutDialog(self, self.db_manager, self.current_user)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.update_dashboard()
+            self.load_checkouts()
+            self.load_documents()
+
+    def show_return_dialog(self):
+        if not self.current_user:
+            QMessageBox.warning(self, "Error", "Please login first.")
+            return
+        dialog = ReturnDialog(self, self.db_manager, self.current_user)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.update_dashboard()
+            self.load_checkouts()
+            self.load_documents()
+
+    def load_checkouts(self):
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                               SELECT c.checkout_id, u.username, d.title, c.checkout_date, c.due_date, c.status
+                               FROM checkouts c
+                                        JOIN users u ON c.user_id = u.user_id
+                                        JOIN documents d ON c.doc_id = d.doc_id
+                               ORDER BY c.checkout_date DESC
+                               ''')
+                checkouts = cursor.fetchall()
+                self.checkouts_table.setRowCount(len(checkouts))
+                for row, checkout in enumerate(checkouts):
+                    for col, value in enumerate(checkout):
+                        item = QTableWidgetItem(str(value))
+                        self.checkouts_table.setItem(row, col, item)
+        except Exception as e:
+            logger.error(f"Error loading checkouts: {e}")
+
+    def handle_login(self):
+        username = self.username_input.text().strip()
+        password = self.password_input.text().strip()
+
+        if not username or not password:
+            QMessageBox.warning(self, "Error", "Please enter both username and password.")
+            return
+
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
+                user_row = cursor.fetchone()
+
+                if not user_row:
+                    QMessageBox.warning(self, "Login Failed", "Invalid username or password.")
+                    logger.warning(f"Failed login attempt for username: {username}")
+                    return
+
+                user = dict(user_row)
+
+                if not SecurityManager.verify_password(password, user["password_hash"], user["salt"]):
+                    QMessageBox.warning(self, "Login Failed", "Invalid username or password.")
+                    logger.warning(f"Failed password verification for user: {username}")
+                    return
+
+                if not user["is_active"]:
+                    QMessageBox.warning(self, "Account Locked", "Your account is inactive or locked.")
+                    return
+
+                # Update last login
+                cursor.execute("UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE user_id = ?", (user['user_id'],))
+                conn.commit()
+
+                self.current_user = user
+                self.user_info_label.setText(f"Logged in as: {user['username']} ({user['role']})")
+                self.welcome_label.setText(f"Welcome, {user['full_name']}!")
+
+                # Update UI based on permissions
+                self.update_ui_permissions()
+
+                # Load all data
+                self.refresh_dashboard()
+                self.load_documents()
+                self.load_checkouts()
+
+                # Switch to main screen
+                self.stacked_widget.setCurrentIndex(1)
+                self.status_bar.showMessage(f"Login successful - Welcome {user['full_name']}")
+
+                logger.info(f"User {username} logged in successfully")
+        except Exception as e:
+            logger.error(f"Login error: {e}")
+            QMessageBox.warning(self, "Error", f"Login failed: {str(e)}")
+
+    def handle_logout(self):
+        if self.current_user:
+            username = self.current_user['username']
+            logger.info(f"User {username} logged out")
+
+        self.current_user = None
+        self.username_input.clear()
+        self.password_input.clear()
+        self.stacked_widget.setCurrentIndex(0)
+        self.status_bar.showMessage("Logged out successfully")
+
+    def perform_search(self):
+        title = f"%{self.search_title.text().strip()}%"
+        author = f"%{self.search_author.text().strip()}%"
+        category = self.search_category.currentText()
+
+        query = "SELECT doc_id, title, author, category, publisher, is_available FROM documents WHERE title LIKE ? AND author LIKE ?"
+        params = [title, author]
+
+        if category != "All":
+            query += " AND category = ?"
+            params.append(category)
+
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(query, params)
+                rows = cursor.fetchall()
+
+            self.search_results_table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                for j, col in enumerate(row):
+                    if j == 5:  # Available column
+                        value = "Yes" if col == 1 else "No"
+                    else:
+                        value = str(col) if col else ""
+                    item = QTableWidgetItem(value)
+                    self.search_results_table.setItem(i, j, item)
+
+            self.status_bar.showMessage(f"Found {len(rows)} results")
+        except Exception as e:
+            logger.error(f"Search error: {e}")
+            QMessageBox.warning(self, "Error", f"Search failed: {str(e)}")
+
+    def load_users(self):
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT user_id, username, full_name, email, role, is_active FROM users")
+                rows = cursor.fetchall()
+
+            self.users_table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                for j, col in enumerate(row):
+                    if j == 5:  # Status column
+                        value = "Active" if col == 1 else "Inactive"
+                    else:
+                        value = str(col) if col else ""
+                    item = QTableWidgetItem(value)
+                    self.users_table.setItem(i, j, item)
+        except Exception as e:
+            logger.error(f"Error loading users: {e}")
+
+    def load_logs(self):
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT log_id, user_id, action, resource, timestamp FROM access_logs ORDER BY timestamp DESC LIMIT 100")
+                rows = cursor.fetchall()
+
+            self.logs_table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                for j, col in enumerate(row):
+                    item = QTableWidgetItem(str(col) if col else "")
+                    self.logs_table.setItem(i, j, item)
+        except Exception as e:
+            logger.error(f"Error loading logs: {e}")
+
+    def refresh_dashboard(self):
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT COUNT(*) FROM documents")
+                self.total_docs_label.setText(f"Total Documents: {cursor.fetchone()[0]}")
+
+                cursor.execute("SELECT COUNT(*) FROM users")
+                self.total_users_label.setText(f"Total Users: {cursor.fetchone()[0]}")
+
+                cursor.execute("SELECT COUNT(*) FROM checkouts WHERE status='active'")
+                self.active_checkouts_label.setText(f"Active Checkouts: {cursor.fetchone()[0]}")
+
+                # Load recent activity
+                cursor.execute("""
+                               SELECT title, checkout_date
+                               FROM checkouts c
+                                        JOIN documents d ON c.doc_id = d.doc_id
+                               ORDER BY checkout_date DESC LIMIT 5
+                               """)
+                activities = cursor.fetchall()
+                self.activity_list.clear()
+                for activity in activities:
+                    self.activity_list.addItem(f"{activity['title']} - {activity['checkout_date']}")
+        except Exception as e:
+            logger.error(f"Error refreshing dashboard: {e}")
+
+    def update_dashboard(self):
+        self.refresh_dashboard()
+
+    def check_session_timeout(self):
+        if self.current_user:
+            if (datetime.now() - self.last_activity).seconds > SecurityManager.SESSION_TIMEOUT:
+                QMessageBox.information(self, "Session Expired", "Your session has expired. Please login again.")
+                self.handle_logout()
+
+    def show_profile(self):
+        if not self.current_user:
+            return
+        profile_info = f"""
+<h3>User Profile</h3>
+<table>
+<tr><td><b>Username:</b></td><td>{self.current_user['username']}</td></tr>
+<tr><td><b>Name:</b></td><td>{self.current_user['full_name']}</td></tr>
+<tr><td><b>Email:</b></td><td>{self.current_user['email']}</td></tr>
+<tr><td><b>Role:</b></td><td>{self.current_user['role'].upper()}</td></tr>
+<tr><td><b>Created:</b></td><td>{self.current_user['created_at']}</td></tr>
+<tr><td><b>Last Login:</b></td><td>{self.current_user['last_login'] or 'N/A'}</td></tr>
+</table>
+        """
+        msg = QMessageBox(self)
+        msg.setWindowTitle("User Profile")
+        msg.setTextFormat(Qt.TextFormat.RichText)
+        msg.setText(profile_info)
+        msg.exec()
+
+    def show_register_dialog(self):
+        dialog = RegisterDialog(self, self.db_manager)
+        dialog.exec()
+
+    def show_add_document_dialog(self):
+        if not self.current_user:
+            QMessageBox.warning(self, "Error", "Please login first.")
+            return
+
+        # Check permissions
+        if self.current_user['role'] not in ['admin', 'librarian']:
+            QMessageBox.warning(self, "Permission Denied", "You don't have permission to add documents.")
+            return
+
+        dialog = AddDocumentDialog(self, self.db_manager, self.current_user)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.load_documents()
+            self.refresh_dashboard()
+            self.status_bar.showMessage("Document added successfully")
+
+    def edit_selected_document(self):
+        if not self.current_user:
+            QMessageBox.warning(self, "Error", "Please login first.")
+            return
+
+        # Check permissions
+        if self.current_user['role'] not in ['admin', 'librarian']:
+            QMessageBox.warning(self, "Permission Denied", "You don't have permission to edit documents.")
+            return
+
+        selected = self.documents_table.currentRow()
+        if selected >= 0:
+            doc_id = self.documents_table.item(selected, 0).text()
+            QMessageBox.information(self, "Edit Document",
+                                    f"Editing document ID: {doc_id}\n\nEdit functionality coming soon!")
+        else:
+            QMessageBox.warning(self, "No Selection", "Please select a document to edit.")
+
+    def delete_selected_document(self):
+        if not self.current_user:
+            QMessageBox.warning(self, "Error", "Please login first.")
+            return
+
+        # Check permissions - only admin can delete
+        if self.current_user['role'] != 'admin':
+            QMessageBox.warning(self, "Permission Denied", "Only administrators can delete documents.")
+            return
+
+        selected = self.documents_table.currentRow()
+        if selected < 0:
+            QMessageBox.warning(self, "No Selection", "Please select a document to delete.")
+            return
+
+        doc_id = self.documents_table.item(selected, 0).text()
+        title = self.documents_table.item(selected, 1).text()
+
+        reply = QMessageBox.question(
+            self, "Confirm Delete",
+            f"Are you sure you want to delete:\n\n'{title}'?\n\nThis action cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+
+        if reply == QMessageBox.StandardButton.Yes:
+            try:
+                with self.db_manager.get_connection() as conn:
+                    cursor = conn.cursor()
+
+                    # Check if document is currently checked out
+                    cursor.execute("SELECT COUNT(*) FROM checkouts WHERE doc_id = ? AND status = 'active'", (doc_id,))
+                    if cursor.fetchone()[0] > 0:
+                        QMessageBox.warning(self, "Cannot Delete",
+                                            "This document is currently checked out and cannot be deleted.")
+                        return
+
+                    cursor.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+                    conn.commit()
+
+                    self.load_documents()
+                    self.refresh_dashboard()
+                    self.status_bar.showMessage(f"Document '{title}' deleted successfully")
+                    logger.info(f"Document {doc_id} '{title}' deleted by {self.current_user['username']}")
+            except Exception as e:
+                logger.error(f"Delete error: {e}")
+                QMessageBox.warning(self, "Error", f"Failed to delete document: {str(e)}")
+
+    def filter_documents(self, category):
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                if category == "All Categories":
+                    cursor.execute("SELECT doc_id, title, author, category, publisher, is_available FROM documents")
+                else:
+                    cursor.execute(
+                        "SELECT doc_id, title, author, category, publisher, is_available FROM documents WHERE category = ?",
+                        (category,)
+                    )
+                documents = cursor.fetchall()
+
+                self.documents_table.setRowCount(len(documents))
+                for row, doc in enumerate(documents):
+                    for col, value in enumerate(doc):
+                        if col == 5:  # Available column
+                            display_value = "Yes" if value == 1 else "No"
+                        else:
+                            display_value = str(value) if value else ""
+                        item = QTableWidgetItem(display_value)
+                        self.documents_table.setItem(row, col, item)
+
+                self.status_bar.showMessage(f"Showing {len(documents)} documents")
+        except Exception as e:
+            logger.error(f"Error filtering documents: {e}")
+
+    def load_documents(self):
+        try:
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT doc_id, title, author, category, publisher, is_available FROM documents")
+                documents = cursor.fetchall()
+
+                self.documents_table.setRowCount(len(documents))
+                for row, doc in enumerate(documents):
+                    for col, value in enumerate(doc):
+                        if col == 5:  # Available column
+                            display_value = "Yes" if value == 1 else "No"
+                        else:
+                            display_value = str(value) if value else ""
+                        item = QTableWidgetItem(display_value)
+                        self.documents_table.setItem(row, col, item)
+        except Exception as e:
+            logger.error(f"Error loading documents: {e}")
+
+    def mousePressEvent(self, event):
+        self.last_activity = datetime.now()
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        self.last_activity = datetime.now()
+        super().keyPressEvent(event)
+
+
+if __name__ == "__main__":
+    try:
+        app = QApplication(sys.argv)
+        app.setStyle('Fusion')
+        window = LibraryManagementSystem()
+        window.show()
+        sys.exit(app.exec())
+    except Exception as e:
+        logger.error(f"Application error: {e}")
+        print(f"Fatal error: {e}")
+        sys.exit(1)
